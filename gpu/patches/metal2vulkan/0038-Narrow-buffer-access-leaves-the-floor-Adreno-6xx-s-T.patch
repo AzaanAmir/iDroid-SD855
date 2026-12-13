@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sat, 12 Dec 2026 16:59:57 +0000
+Subject: [PATCH] Narrow buffer access leaves the floor: Adreno 6xx's Turnip is
+ above it
+
+storageBuffer16BitAccess and storageBuffer8BitAccess are enabled where the device reports them
+instead of refusing the device. Without them the translator already reads whole 32-bit words and
+shifts and masks, and stores a sub-word through two word atomics (lower::access::psb,
+memory::leaf::Units::storage_on), so no second code path is added: only the floor's refusal goes.
+Adreno 6xx (Snapdragon 855's Adreno 640 through Turnip) has neither feature.
+
+runtime-floor.json follows. The golden hashes and the public fixtures' expectations that are
+translated against the floor profile need regenerating where they use a narrow buffer unit.
+---
+ crates/metal2vulkan-runtime/README.md         | 13 +++++-
+ crates/metal2vulkan-runtime/src/floor.rs      | 22 +++++++---
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 41 +++++++++++++------
+ .../profiles/runtime-floor.json               |  2 -
+ 4 files changed, 56 insertions(+), 22 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 23ae3f369de5fc4a27f8d8ed1ea2164dd107763f..1b2881b03df9cdd14db84ff86c17fa44c6db51c5 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7229,8 +7229,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `shaderImageGatherExtended` | `VkPhysicalDeviceFeatures` | a gather at an offset the shader computes; Vulkan 1.4 requires it |
+ | `shaderInt16` | `VkPhysicalDeviceFeatures` | `short` and `ushort` in shaders |
+ | `shaderInt8` | `VkPhysicalDeviceVulkan12Features` | `char` and `uchar` in shaders |
+-| `storageBuffer16BitAccess` | `VkPhysicalDeviceVulkan11Features` | 16-bit values in buffers |
+-| `storageBuffer8BitAccess` | `VkPhysicalDeviceVulkan12Features` | 8-bit values in buffers |
+ | `scalarBlockLayout` | `VkPhysicalDeviceVulkan12Features` | buffer and push-constant blocks laid out as Metal lays them, where std430 cannot |
+ | `uniformBufferStandardLayout` | `VkPhysicalDeviceVulkan12Features` | uniform blocks in std430 layout |
+ | `vulkanMemoryModel` | `VkPhysicalDeviceVulkan12Features` | the translator's atomics and barriers |
+@@ -7419,6 +7417,17 @@ function the extended-range blends that would take it.
+ |---|---|---|
+ | `dualSrcBlend` | `VkPhysicalDeviceFeatures` | a fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) as the blend's second source (`Source1Color`, `Source1Alpha` and their complements) |
+ 
++### Narrow buffer access
++
++8- and 16-bit values in buffers have two forms. Where the device reports the features below, device
++creation enables them and the translator loads and stores a 1- or 2-byte unit directly; elsewhere
++it reads whole 32-bit words and shifts and masks, and a sub-word store is two word atomics.
++
++| Narrow-storage feature | Structure | Used for |
++|---|---|---|
++| `storageBuffer16BitAccess` | `VkPhysicalDeviceVulkan11Features` | 16-bit values in buffers |
++| `storageBuffer8BitAccess` | `VkPhysicalDeviceVulkan12Features` | 8-bit values in buffers |
++
+ ### Quad control
+ 
+ A fragment function whose group operations read, combine or count other lanes has one form: its
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index d79f34a94f254229b57aba0740be382467e0c277..d1ed7f7e53bdd1941da84b509be52e17c29ac18c 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -642,14 +642,12 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
+     // requires it of every device.
+     feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
+-    // The translator's shaders: 8-, 16- and 64-bit integers, 8- and 16-bit values in buffers,
+-    // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
+-    // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
+-    // out (plain arrays and scalars), which needs no feature.
++    // The translator's shaders: 8-, 16- and 64-bit integers, scalar and std430 layout of buffer,
++    // uniform and push-constant blocks, and the Vulkan memory model with device scope for atomics
++    // and barriers. Threadgroup memory is implicitly laid out (plain arrays and scalars), which
++    // needs no feature. 8- and 16-bit values in buffers are optional (`NARROW_STORAGE`).
+     feature!(core.shader_int16 => ShaderInt16),
+     feature!(vulkan12.shader_int8 => ShaderInt8),
+-    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
+-    feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
+     feature!(vulkan12.scalar_block_layout => ScalarBlockLayout),
+     feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
+     feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
+@@ -898,6 +896,16 @@ pub(crate) const VIEWPORT_INDEX: &[Feature] =
+ pub(crate) const VERTEX_STORES: &[Feature] =
+     &[feature!(core.vertex_pipeline_stores_and_atomics => VertexPipelineStoresAndAtomics)];
+ 
++/// The features device creation enables where the device reports them, for 8- and 16-bit values in
++/// buffers. Where they are reported the translator loads and stores a 1- or 2-byte unit directly;
++/// elsewhere it reads whole 32-bit words and shifts and masks, and stores through two word atomics
++/// (`lower::access::psb`, `memory::leaf::Units::storage_on`). Adreno 6xx (Turnip) lacks them. No
++/// answer chooses a second form of the same result, only a slower or faster one.
++pub(crate) const NARROW_STORAGE: &[Feature] = &[
++    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
++    feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
++];
++
+ /// The feature of `VK_KHR_shader_quad_control` (one of [`OPTIONAL_EXTENSIONS`]), which device
+ /// creation enables where the device lists the extension and reports it: a fragment function whose
+ /// group operations read, combine or count other lanes runs its quads whole
+@@ -1032,6 +1040,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     MULTI_VIEWPORTS,
+     VIEWPORT_INDEX,
+     VERTEX_STORES,
++    NARROW_STORAGE,
+     QUAD_CONTROL,
+     PIXEL_INTERLOCK,
+     BARYCENTRICS,
+@@ -1703,6 +1712,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         .chain(MULTI_VIEWPORTS)
+         .chain(VIEWPORT_INDEX)
+         .chain(VERTEX_STORES)
++        .chain(NARROW_STORAGE)
+         .chain(QUAD_CONTROL)
+         .chain(PIXEL_INTERLOCK)
+     {
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index aab6ed217cf7575c9df46de3878c698432b8cd0d..98854369b6dbd08fa7893f3a775d7e18ec71989f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -10,7 +10,7 @@ use crate::floor::{
+     BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS,
+     CALIBRATION_EXTENSIONS, CLIP_DISTANCES, DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE,
+     DUAL_SOURCE_BLENDS, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS,
+-    LINEAR_ATTACHMENTS, LOGIC_OPS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, MULTI_VIEWPORTS, OPTIONAL,
++    LINEAR_ATTACHMENTS, LOGIC_OPS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, MULTI_VIEWPORTS, NARROW_STORAGE, OPTIONAL,
+     OPTIONAL_EXTENSIONS,
+     OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
+     PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY,
+@@ -95,8 +95,6 @@ pub(super) fn at_the_floor() -> Queried {
+     features.vulkan12.shader_output_layer = vk::TRUE;
+     features.core.shader_int16 = vk::TRUE;
+     features.vulkan12.shader_int8 = vk::TRUE;
+-    features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
+-    features.vulkan12.storage_buffer8_bit_access = vk::TRUE;
+     features.vulkan12.scalar_block_layout = vk::TRUE;
+     features.vulkan12.uniform_buffer_standard_layout = vk::TRUE;
+     features.vulkan12.vulkan_memory_model = vk::TRUE;
+@@ -452,6 +450,7 @@ fn a_device_at_the_floor_is_above_it() {
+         .chain(MULTI_VIEWPORTS)
+         .chain(VIEWPORT_INDEX)
+         .chain(VERTEX_STORES)
++        .chain(NARROW_STORAGE)
+         .chain(QUAD_CONTROL)
+         .chain(PIXEL_INTERLOCK)
+         .chain(BARYCENTRICS)
+@@ -532,7 +531,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 58] = [
++    let cases: [(Clear, Missing); 56] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -637,14 +636,6 @@ fn each_missing_feature_is_named() {
+             |f| f.vulkan12.shader_int8 = vk::FALSE,
+             feature(V12, "shaderInt8"),
+         ),
+-        (
+-            |f| f.vulkan11.storage_buffer16_bit_access = vk::FALSE,
+-            feature(V11, "storageBuffer16BitAccess"),
+-        ),
+-        (
+-            |f| f.vulkan12.storage_buffer8_bit_access = vk::FALSE,
+-            feature(V12, "storageBuffer8BitAccess"),
+-        ),
+         (
+             |f| f.vulkan12.scalar_block_layout = vk::FALSE,
+             feature(V12, "scalarBlockLayout"),
+@@ -2314,6 +2305,10 @@ fn the_readme_states_the_floor() {
+             ["Vertex-store feature", "Structure", "Used for"],
+             VERTEX_STORES,
+         ),
++        (
++            ["Narrow-storage feature", "Structure", "Used for"],
++            NARROW_STORAGE,
++        ),
+         (
+             ["Quad-control feature", "Structure", "Used for"],
+             QUAD_CONTROL,
+@@ -2908,3 +2903,25 @@ fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration
+     let no_loop = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert!(!no_loop.tile_image_color_read);
+ }
++
++/// A device without `storageBuffer16BitAccess` and `storageBuffer8BitAccess` (Adreno 6xx's Turnip)
++/// is above the floor with neither enabled; one that reports them has both enabled and forwarded to
++/// the translator.
++#[test]
++fn a_device_without_narrow_buffer_access_is_above_the_floor() {
++    use crate::floor::shader_enables;
++    use metal2vulkan::device::VkFeature;
++
++    let bare = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
++    let enables = shader_enables(&bare);
++    assert!(!enables.features.contains(&VkFeature::StorageBuffer16BitAccess));
++    assert!(!enables.features.contains(&VkFeature::StorageBuffer8BitAccess));
++
++    let mut device = at_the_floor();
++    device.features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
++    device.features.vulkan12.storage_buffer8_bit_access = vk::TRUE;
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    let enables = shader_enables(&capabilities);
++    assert!(enables.features.contains(&VkFeature::StorageBuffer16BitAccess));
++    assert!(enables.features.contains(&VkFeature::StorageBuffer8BitAccess));
++}
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 4cd7246fdadc2863b68b43255e7e96f81ef8e4ac..6a3135e1f29ff74bdc3908b7f47346345dbb85f8 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1143,7 +1143,6 @@
+           "occlusionQueryPrecise": true
+         },
+         "VkPhysicalDeviceVulkan11Features": {
+-          "storageBuffer16BitAccess": true,
+           "multiview": true,
+           "shaderDrawParameters": true
+         },
+@@ -1164,7 +1163,6 @@
+           "shaderStorageTexelBufferArrayNonUniformIndexing": true,
+           "samplerMirrorClampToEdge": true,
+           "shaderInt8": true,
+-          "storageBuffer8BitAccess": true,
+           "scalarBlockLayout": true,
+           "uniformBufferStandardLayout": true,
+           "vulkanMemoryModel": true,
