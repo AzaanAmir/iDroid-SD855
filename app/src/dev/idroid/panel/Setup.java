@@ -170,14 +170,10 @@ final class Setup {
         }
     }
 
+    // This copy takes any kernel: the upstream check (Linux 5.10 or later) is off here, as the
+    // owner of this phone (Linux 4.14) asked. Nothing else about the check changes.
     private static boolean kernelVersionOk(int minor) {
-        String[] v = kernelRelease().split("[.-]");
-        try {
-            int major = Integer.parseInt(v[0]), vminor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && vminor >= minor);
-        } catch (RuntimeException e) {
-            return true;
-        }
+        return true;
     }
 
     static long totalMemory(Context c) {
